@@ -1,0 +1,318 @@
+package regex
+
+import vec
+
+// Holds how many steps an expression may take.
+fn longest() usize {
+    100000
+}
+
+// The steps of an expression, three numbers each: what to do and two more.
+struct program {
+    steps vec.Words
+    classes classes
+    // Holds the count of the places that groups keep.
+    slots usize
+    // Tells which bytes a match can start with. The last bit stands for every
+    // byte past ASCII.
+    firsts vec.Words
+
+    fn copy(self) program {
+        program {
+            steps = self.steps.Copy()
+            classes = self.classes.copy()
+            slots = self.slots
+            firsts = self.firsts.Copy()
+        }
+    }
+
+    fn len(self) usize {
+        self.steps.Len() / 3
+    }
+
+    fn add(&self, kind u64, first u64, second u64) usize {
+        self.steps.Push(kind)
+        self.steps.Push(first)
+        self.steps.Push(second)
+        self.len() - 1
+    }
+
+    fn kind(self, step usize) u64 {
+        self.steps.At(step * 3)
+    }
+
+    fn first(self, step usize) u64 {
+        self.steps.At(step * 3 + 1)
+    }
+
+    fn second(self, step usize) u64 {
+        self.steps.At(step * 3 + 2)
+    }
+
+    fn aim(&self, step usize, field usize) void {
+        self.steps.Set(step * 3 + field, u64.From(self.len()))
+    }
+
+    // Reports whether a step takes a code point.
+    fn takes(self, step usize, code u64) bool {
+        const kind = self.kind(step)
+        if kind == stepCode() return self.first(step) == code
+        if kind != stepClass() return false
+        self.classes.has(usize.From(self.first(step)), code)
+    }
+
+    fn mayStart(self, byte u64) bool {
+        if byte > 127 return self.firsts.At(2) > 0
+        const bits = self.firsts.At(usize.From(byte / 64))
+        ((bits >> (byte % 64)) & 1) == 1
+    }
+
+    // Finds the bytes a match can start with. When it can be empty, every
+    // byte is one.
+    fn findFirsts(&self) void {
+        var seen = vec.NewWords()
+        seen.Resize(self.len(), 0)
+        var left = vec.NewWords()
+        left.Push(0)
+        while left.Len() > 0 {
+            const step = left.Pop() else {
+                return
+            }
+            const at = usize.From(step)
+            if seen.At(at) == 1 {
+                continue
+            }
+            seen.Set(at, 1)
+            if self.kind(at) == stepMatch() {
+                self.firsts.Set(0, 18446744073709551615)
+                self.firsts.Set(1, 18446744073709551615)
+                self.firsts.Set(2, 1)
+                return
+            }
+            self.follow(at, &left)
+        }
+    }
+
+    fn follow(&self, step usize, &left vec.Words) void {
+        const kind = self.kind(step)
+        if kind == stepCode() || kind == stepClass() {
+            self.addFirsts(step)
+            return
+        }
+        if kind == stepJump() || kind == stepSplit() {
+            left.Push(self.first(step))
+            if kind == stepSplit() {
+                left.Push(self.second(step))
+            }
+            return
+        }
+        left.Push(u64.From(step + 1))
+    }
+
+    fn addFirsts(&self, step usize) void {
+        var code u64 = 0
+        while code < 128 {
+            if self.takes(step, code) {
+                const at = usize.From(code / 64)
+                const bits = self.firsts.At(at)
+                self.firsts.Set(at, bits | (1 << (code % 64)))
+            }
+            code += 1
+        }
+        if self.kind(step) == stepClass() || self.first(step) > 127 {
+            self.firsts.Set(2, 1)
+        }
+    }
+}
+
+fn stepMatch() u64 {
+    0
+}
+
+fn stepCode() u64 {
+    1
+}
+
+fn stepClass() u64 {
+    2
+}
+
+// Goes on at two places, the first one preferred.
+fn stepSplit() u64 {
+    3
+}
+
+fn stepJump() u64 {
+    4
+}
+
+// Keeps the place in a slot.
+fn stepSave() u64 {
+    5
+}
+
+fn stepAssert() u64 {
+    6
+}
+
+// Turns the parts of an expression into steps.
+struct writer {
+    parts parts
+    program program
+
+    fn full(self) bool {
+        self.program.len() > longest()
+    }
+
+    fn write(&self, part u64) void {
+        if part == 0 || self.full() return
+        const kind = self.parts.at(part, 0)
+        const first = self.parts.at(part, 1)
+        if kind == partCode() {
+            discard self.program.add(stepCode(), first, 0)
+        }
+        if kind == partClass() {
+            discard self.program.add(stepClass(), first, 0)
+        }
+        if kind == partAssertion() {
+            discard self.program.add(stepAssert(), first, 0)
+        }
+        if kind == partSequence() {
+            self.sequence(self.parts.at(part, 3))
+        }
+        self.writeOuter(part, kind, first)
+    }
+
+    fn writeOuter(&self, part u64, kind u64, first u64) void {
+        const inner = self.parts.at(part, 3)
+        if kind == partChoice() {
+            self.choice(inner)
+        }
+        if kind == partGroup() {
+            discard self.program.add(stepSave(), first * 2, 0)
+            self.write(inner)
+            discard self.program.add(stepSave(), first * 2 + 1, 0)
+        }
+        if kind == partRepeat() {
+            self.repeat(inner, first - 1, self.parts.at(part, 2))
+        }
+    }
+
+    fn sequence(&self, first u64) void {
+        var part = first
+        while part > 0 {
+            self.write(part)
+            part = self.parts.at(part, 4)
+        }
+    }
+
+    fn choice(&self, first u64) void {
+        var part = first
+        var jumps = vec.NewWords()
+        while self.parts.at(part, 4) > 0 {
+            const split = self.split(false)
+            self.write(part)
+            const jump = self.program.add(stepJump(), 0, 0)
+            jumps.Push(u64.From(jump))
+            self.program.aim(split, 2)
+            part = self.parts.at(part, 4)
+        }
+        self.write(part)
+        var index usize = 0
+        while index < jumps.Len() {
+            self.program.aim(usize.From(jumps.At(index)), 1)
+            index += 1
+        }
+    }
+
+    // Adds a split that goes on right after it, preferred unless few are.
+    // The other place is set later, in the field `leaving` names.
+    fn split(&self, few bool) usize {
+        const step = self.program.add(stepSplit(), 0, 0)
+        self.program.aim(step, 2 if few else 1)
+        step
+    }
+
+    // Writes a part as often as it must come, then as often as it may. The
+    // most counts as the parser wrote it.
+    fn repeat(&self, part u64, least u64, bound u64) void {
+        const few = bound % 2 == 1
+        if bound < 2 {
+            self.copies(part, least - 1 if least > 0 else 0)
+            self.unbounded(part, least > 0, few)
+            return
+        }
+        self.copies(part, least)
+        var left = bound / 2 - 1 - least
+        var splits = vec.NewWords()
+        while left > 0 && !self.full() {
+            splits.Push(u64.From(self.split(few)))
+            self.write(part)
+            left -= 1
+        }
+        self.leave(splits, few)
+    }
+
+    fn copies(&self, part u64, count u64) void {
+        var left = count
+        while left > 0 && !self.full() {
+            self.write(part)
+            left -= 1
+        }
+    }
+
+    fn leave(&self, splits vec.Words, few bool) void {
+        const field usize = 1 if few else 2
+        var index usize = 0
+        while index < splits.Len() {
+            self.program.aim(usize.From(splits.At(index)), field)
+            index += 1
+        }
+    }
+
+    fn unbounded(&self, part u64, once bool, few bool) void {
+        const field usize = 1 if few else 2
+        if !once && !self.mayBeEmpty(part) {
+            const start = self.split(few)
+            self.write(part)
+            discard self.program.add(stepJump(), u64.From(start), 0)
+            self.program.aim(start, field)
+            return
+        }
+        // A part that can be empty runs once before the choice to repeat it,
+        // which keeps the places of its groups right.
+        var splits = vec.NewWords()
+        if !once {
+            splits.Push(u64.From(self.split(few)))
+        }
+        const start = u64.From(self.program.len())
+        self.write(part)
+        const again = self.program.add(stepSplit(), start, start)
+        self.program.aim(again, field)
+        self.leave(splits, few)
+    }
+
+    fn mayBeEmpty(self, part u64) bool {
+        if part == 0 return true
+        const kind = self.parts.at(part, 0)
+        if kind == partCode() || kind == partClass() return false
+        const inner = self.parts.at(part, 3)
+        if kind == partRepeat() {
+            return self.parts.at(part, 1) == 1 || self.mayBeEmpty(inner)
+        }
+        if kind == partGroup() return self.mayBeEmpty(inner)
+        if kind == partAssertion() return true
+        self.anyEmpty(inner, kind == partChoice())
+    }
+
+    // Reports whether one part of a choice, or every part of a sequence,
+    // may be empty.
+    fn anyEmpty(self, first u64, choice bool) bool {
+        var part = first
+        while part > 0 {
+            if self.mayBeEmpty(part) == choice return choice
+            part = self.parts.at(part, 4)
+        }
+        !choice
+    }
+}

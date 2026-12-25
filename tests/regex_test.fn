@@ -1,0 +1,117 @@
+package regex
+
+import std.format
+import std.text
+import vec
+
+fn compiled(source String) Regex {
+    const expression = Compile(source) else reason {
+        panic(source + ": " + reason)
+    }
+    expression
+}
+
+test "groups are found by number and by name" {
+    const date = compiled("(?P<year>\\d{4})-(\\d\\d)(-\\d\\d)?")
+    const found = date.Find("on 2026-12.") else {
+        panic("no match")
+    }
+    expect(found.Text() == "2026-12" && found.Start == 3 && found.End == 10)
+    const year = date.Named(found, "year") else {
+        panic("no year")
+    }
+    expect(year == "2026" && date.Groups() == 3)
+    match found.Group(3) {
+        Some(day): panic("day " + day)
+        None: pass()
+    }
+    match date.Named(found, "day") {
+        Some(day): panic("day " + day)
+        None: pass()
+    }
+    const empty = compiled("(x*)a").Find("a") else {
+        panic("no match")
+    }
+    const group = empty.Group(1) else {
+        panic("no group")
+    }
+    expect(group == "")
+}
+
+test "matches are replaced" {
+    const pair = compiled("(\\w+)=(?<value>\\w+)")
+    expect(pair.Replace("a=1, b=2;", "$value: $1") == "1: a, 2: b;")
+    expect(pair.Replace("a=1", "${1}x$$ $1x $9 $ ${") == "ax$   $ ${")
+    const louder = compiled("o+").ReplaceWith("foo do", fn(found Match) String {
+        "<" + format.U64(found.End - found.Start) + ">"
+    })
+    expect(louder == "f<2> d<1>")
+    expect(compiled("").Replace("éa", "-") == "-é-a-")
+    expect(compiled("x").Replace("abc", "y") == "abc")
+}
+
+fn joined(parts vec.Vec<String>) String {
+    var out = ""
+    parts.Each(fn(at usize, part String) void capture(&out) {
+        out += part + "/"
+    })
+    out
+}
+
+test "texts are cut at matches" {
+    expect(joined(compiled(",\\s*").Split("a, b,,c")) == "a/b//c/")
+    expect(joined(compiled("").Split("abé")) == "a/b/é/")
+    expect(joined(compiled(",").Split("")) == "/")
+    expect(compiled("\\d").FindAll("1a23").Len() == 3)
+}
+
+test "a search can start inside a text" {
+    const word = compiled("\\bb")
+    match word.FindFrom("ab b", 1) {
+        Some(found): expect(found.Start == 3)
+        None: fail(0)
+    }
+    match compiled("^b").FindFrom("ab", 1) {
+        Some(found): fail(found.Start)
+        None: pass()
+    }
+    match word.FindFrom("ab", 3) {
+        Some(found): fail(found.Start)
+        None: pass()
+    }
+}
+
+test "an escaped text matches itself" {
+    const odd = "a.b*[c]{1}(d)|^$\\+? é"
+    const found = compiled("^" + Escape(odd) + "$")
+    expect(found.IsMatch(odd) && !found.IsMatch("aXb"))
+    expect(found.Source() == "^" + Escape(odd) + "$")
+}
+
+test "expressions that trap others take linear time" {
+    var value = ""
+    var index = 0
+    while index < 2000 {
+        value += "a"
+        index += 1
+    }
+    expect(!compiled("(a*)*b").IsMatch(value))
+    expect(!compiled("(a|aa)+$b").IsMatch(value))
+    expect(compiled("(a?){500}a{500}").IsMatch(value))
+    match Compile("((a{100}){100}){100}") {
+        Ok(expression): fail(0)
+        Err(reason): expect(reason == "expression is too large")
+    }
+}
+
+test "errors tell the place" {
+    match Compile("ab(c") {
+        Ok(expression): fail(0)
+        Err(reason): expect(reason == "byte 4: group is not closed")
+    }
+    // Go takes a name twice, RE2 does not.
+    match Compile("(?P<a>x)(?P<a>y)") {
+        Ok(expression): fail(0)
+        Err(reason): expect(text.Contains(reason, "same name"))
+    }
+}

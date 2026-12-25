@@ -1,0 +1,263 @@
+package regex
+
+import std.text
+import unicode
+import vec
+
+// The places in the program that a search has reached at one point of the
+// text, the preferred first, with what the groups of each one hold.
+struct threads {
+    steps vec.Words
+    places vec.Words
+    slots vec.Words
+
+    fn has(self, step usize) bool {
+        const place = usize.From(self.places.At(step))
+        place < self.steps.Len() && self.steps.At(place) == u64.From(step)
+    }
+
+    fn add(&self, step usize) void {
+        self.places.Set(step, u64.From(self.steps.Len()))
+        self.steps.Push(u64.From(step))
+    }
+
+    fn clear(&self) void {
+        while self.steps.Len() > 0 {
+            discard self.steps.Pop()
+        }
+    }
+}
+
+fn newThreads(count usize, slots usize) threads {
+    var places = vec.NewWords()
+    places.Resize(count, 0)
+    var kept = vec.NewWords()
+    kept.Resize(count * slots, 0)
+    threads { steps = vec.NewWords() places = places slots = kept }
+}
+
+// The way through the program that is followed, and what was found.
+struct way {
+    // Holds the places of the groups, plus one so that zero is none.
+    slots vec.Words
+    // Holds the steps still to follow, and the slots to put back, as pairs.
+    left vec.Words
+    // Holds the places of the best match so far.
+    found vec.Words
+    matched bool
+
+    fn later(&self, step u64) void {
+        self.left.Push(step * 2)
+        self.left.Push(0)
+    }
+
+    // Goes on after a step that takes nothing from the text. Returns false
+    // for one that waits for a code point or ends a match.
+    fn follow(&self, program program, value String, at u64, step usize) bool {
+        const kind = program.kind(step)
+        const first = program.first(step)
+        const after = u64.From(step + 1)
+        if kind == stepJump() {
+            self.later(first)
+            return true
+        }
+        if kind == stepSplit() {
+            self.later(program.second(step))
+            self.later(first)
+            return true
+        }
+        if kind == stepAssert() {
+            if holds(first, value, at) {
+                self.later(after)
+            }
+            return true
+        }
+        if kind != stepSave() return false
+        const slot = usize.From(first)
+        if slot < self.slots.Len() {
+            self.left.Push(first * 2 + 1)
+            self.left.Push(self.slots.At(slot))
+            self.slots.Set(slot, at + 1)
+        }
+        self.later(after)
+        true
+    }
+
+    fn blank(&self) void {
+        var index usize = 0
+        while index < self.slots.Len() {
+            self.slots.Set(index, 0)
+            index += 1
+        }
+    }
+}
+
+// Follows a step and all it leads to without taking from the text, and adds
+// the ones that wait to a set of threads.
+fn reach(
+    program program,
+    value String,
+    at u64,
+    start usize,
+    &way way,
+    &into threads
+) void {
+    way.later(u64.From(start))
+    while way.left.Len() > 0 {
+        const old = way.left.Pop() else {
+            return
+        }
+        const next = way.left.Pop() else {
+            return
+        }
+        const index = usize.From(next / 2)
+        if next % 2 == 1 {
+            way.slots.Set(index, old)
+            continue
+        }
+        if into.has(index) {
+            continue
+        }
+        into.add(index)
+        if !way.follow(program, value, at, index) {
+            keepSlots(index, way.slots, &into)
+        }
+    }
+}
+
+fn keepSlots(step usize, slots vec.Words, &into threads) void {
+    const count = slots.Len()
+    var index usize = 0
+    while index < count {
+        into.slots.Set(step * count + index, slots.At(index))
+        index += 1
+    }
+}
+
+fn loadSlots(step usize, from threads, &way way) void {
+    const count = way.slots.Len()
+    var index usize = 0
+    while index < count {
+        way.slots.Set(index, from.slots.At(step * count + index))
+        index += 1
+    }
+}
+
+// Moves every thread over one code point. A thread that matched ends those
+// after it, which are less preferred.
+fn advance(
+    program program,
+    value String,
+    at u64,
+    from threads,
+    &way way,
+    &into threads
+) void {
+    const code = unicode.CodeAt(value, at)
+    var index usize = 0
+    while index < from.steps.Len() {
+        const step = usize.From(from.steps.At(index))
+        index += 1
+        if program.kind(step) == stepMatch() {
+            loadSlots(step, from, &way)
+            way.found = way.slots.Copy()
+            way.matched = true
+            return
+        }
+        if code.Size > 0 && program.takes(step, code.Value) {
+            loadSlots(step, from, &way)
+            reach(program, value, at + code.Size, step + 1, &way, &into)
+        }
+    }
+}
+
+// Takes one turn at a place: starts a thread there unless a match was found,
+// and moves all of them on. Returns where to go on, or nothing at the end.
+fn turn(
+    program program,
+    value String,
+    place u64,
+    &way way,
+    &now threads,
+    &next threads
+) Option<u64> {
+    const size = text.ByteLen(value)
+    var at = place
+    if now.steps.IsEmpty() {
+        if way.matched return .None
+        at = skipped(program, value, at, size)
+    }
+    if !way.matched {
+        way.blank()
+        reach(program, value, at, 0, &way, &now)
+    }
+    next.clear()
+    advance(program, value, at, now, &way, &next)
+    // Without slots only the answer is wanted, and any match gives it.
+    if at >= size || (way.matched && way.slots.Len() == 0) return .None
+    .Some(at + unicode.CodeAt(value, at).Size)
+}
+
+// Finds the first match at a byte or after it, and leaves its places in the
+// way. Each code point is read once and each step taken at most once for it,
+// so the time grows with the length of the text whatever the expression.
+fn search(
+    program program,
+    value String,
+    from u64,
+    &way way,
+    &left threads,
+    &right threads
+) bool {
+    left.clear()
+    way.matched = false
+    var at = from
+    while true {
+        const middle = turn(program, value, at, &way, &left, &right) else {
+            break
+        }
+        const next = turn(program, value, middle, &way, &right, &left) else {
+            break
+        }
+        at = next
+    }
+    way.matched
+}
+
+// Goes to the next byte a match can start with.
+fn skipped(program program, value String, from u64, size u64) u64 {
+    var at = from
+    while at < size {
+        const byte = byteOf(value, at)
+        // Bytes inside a code point are passed over.
+        if (byte < 128 || byte > 191) && program.mayStart(byte) return at
+        at += 1
+    }
+    at
+}
+
+fn wordAt(value String, at u64) bool {
+    isWord(byteOf(value, at))
+}
+
+fn holds(asked u64, value String, at u64) bool {
+    const size = text.ByteLen(value)
+    if asked == assertStart() return at == 0
+    if asked == assertEnd() return at == size
+    if asked == assertLine() return at == 0 || byteOf(value, at - 1) == 10
+    if asked == assertLineEnd() return at == size || byteOf(value, at) == 10
+    const before = at > 0 && wordAt(value, at - 1)
+    const after = at < size && wordAt(value, at)
+    (before != after) == (asked == assertWord())
+}
+
+fn newWay(slots usize) way {
+    var kept = vec.NewWords()
+    kept.Resize(slots, 0)
+    way {
+        slots = kept
+        left = vec.NewWords()
+        found = vec.NewWords()
+        matched = false
+    }
+}

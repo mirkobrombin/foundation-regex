@@ -1,0 +1,410 @@
+package regex
+
+import std.concurrent
+import std.format
+import std.parse
+import std.text
+import unicode
+import vec
+
+// A match, with what each group of the expression took. Group 0 is the
+// whole.
+struct Match {
+    // Holds the byte the match starts at.
+    Start u64
+    // Holds the byte after its last one.
+    End u64
+    spans vec.Words
+    texts vec.Vec<String>
+
+    // Returns what the whole expression matched.
+    fn Text(self) String {
+        const all = self.texts.At(0, text.Copy) else {
+            return ""
+        }
+        all
+    }
+
+    // Returns what a group took, or nothing when it took no part.
+    fn Group(self, index usize) Option<String> {
+        if self.Span(index).Start == self.Span(index).End {
+            if index >= self.texts.Len() return .None
+            if self.spans.At(index * 2) == 0 return .None
+        }
+        self.texts.At(index, text.Copy)
+    }
+
+    // Returns where a group starts and ends. Both are zero when it took no
+    // part.
+    fn Span(self, index usize) Span {
+        if index * 2 + 1 >= self.spans.Len() return Span { Start = 0 End = 0 }
+        const start = self.spans.At(index * 2)
+        const end = self.spans.At(index * 2 + 1)
+        if start == 0 || end == 0 return Span { Start = 0 End = 0 }
+        Span { Start = start - 1 End = end - 1 }
+    }
+}
+
+// The bytes from a start up to an end.
+struct Span {
+    // Holds the first byte.
+    Start u64
+    // Holds the byte after the last one.
+    End u64
+}
+
+fn slice(value String, start u64, end u64) String {
+    const part = text.Slice(value, start, end) else {
+        return ""
+    }
+    part
+}
+
+fn matchOf(value String, slots vec.Words) Match {
+    var texts = vec.New<String>()
+    var index usize = 0
+    while index < slots.Len() {
+        const start = slots.At(index)
+        const end = slots.At(index + 1)
+        if start > 0 && end > 0 {
+            texts.Push(slice(value, start - 1, end - 1))
+        } else {
+            texts.Push("")
+        }
+        index += 2
+    }
+    Match {
+        Start = slots.At(0) - 1
+        End = slots.At(1) - 1
+        spans = slots.Copy()
+        texts = texts
+    }
+}
+
+// An expression ready to be matched. The time a search takes grows with the
+// length of the text and of the expression, never faster, so expressions and
+// texts of strangers are safe.
+@concurrent.Transferable()
+struct Regex {
+    source String
+    program program
+    names vec.Vec<String>
+
+    // Returns the expression as it was written.
+    fn Source(self) String {
+        text.Copy(self.source)
+    }
+
+    // Counts the groups, without the whole match.
+    fn Groups(self) usize {
+        self.names.Len() - 1
+    }
+
+    // Returns the number of a named group.
+    fn GroupNamed(self, name String) Option<usize> {
+        if name == "" return .None
+        var out Option<usize> = .None
+        self.names.Each(fn(at usize, other String) void capture(name, &out) {
+            if text.Equal(other, name) {
+                out = .Some(at)
+            }
+        })
+        out
+    }
+
+    // Returns what a named group took in a match, or nothing when it took no
+    // part.
+    fn Named(self, found Match, name String) Option<String> {
+        const index = self.GroupNamed(name) else {
+            return .None
+        }
+        found.Group(index)
+    }
+
+    // Reports whether the expression matches anywhere in a text.
+    fn IsMatch(self, value String) bool {
+        var way = newWay(0)
+        var left = newThreads(self.program.len(), 0)
+        var right = newThreads(self.program.len(), 0)
+        search(self.program, value, 0, &way, &left, &right)
+    }
+
+    // Finds the first match in a text.
+    fn Find(self, value String) Option<Match> {
+        self.FindFrom(value, 0)
+    }
+
+    // Finds the first match that starts at a byte or after it. The text
+    // before still counts for `^` and `\b`.
+    fn FindFrom(self, value String, from u64) Option<Match> {
+        if from > text.ByteLen(value) return .None
+        const slots = self.program.slots
+        var way = newWay(slots)
+        var left = newThreads(self.program.len(), slots)
+        var right = newThreads(self.program.len(), slots)
+        const some = search(
+            self.program,
+            value,
+            from,
+            &way,
+            &left,
+            &right
+        )
+        if !some return .None
+        .Some(matchOf(value, way.found))
+    }
+
+    // Visits the matches one after the other, none inside another. An empty
+    // match right after another one does not count.
+    fn Each(self, value String, visit fn(Match) void) void {
+        const slots = self.program.slots
+        var way = newWay(slots)
+        var left = newThreads(self.program.len(), slots)
+        var right = newThreads(self.program.len(), slots)
+        const size = text.ByteLen(value)
+        var at u64 = 0
+        // Holds the end of the last match, plus one.
+        var last u64 = 0
+        while at <= size {
+            const some = search(
+                self.program,
+                value,
+                at,
+                &way,
+                &left,
+                &right
+            )
+            if !some return
+            const start = way.found.At(0)
+            const end = way.found.At(1)
+            if start != end || start != last {
+                visit(matchOf(value, way.found))
+            }
+            last = end
+            if end - 1 > at {
+                at = end - 1
+            } else {
+                const code = unicode.CodeAt(value, at)
+                at += code.Size if code.Size > 0 else 1
+            }
+        }
+    }
+
+    // Lists the matches that `Each` visits.
+    fn FindAll(self, value String) vec.Vec<Match> {
+        var out = vec.New<Match>()
+        self.Each(value, fn(found Match) void capture(&out) {
+            out.Push(copyMatch(found))
+        })
+        out
+    }
+
+    // Puts another text in place of every match. In it `$1` or `${1}` stands
+    // for what a group took, `$name` or `${name}` for a named one and `$$`
+    // for a dollar sign. A name goes on as long as letters, digits and
+    // underscores do.
+    fn Replace(self, value String, by String) String {
+        var out = ""
+        var kept u64 = 0
+        self.Each(
+            value,
+            fn(found Match) void capture(self, value, by, &out, &kept) {
+                out += slice(value, kept, found.Start) +
+                    self.filled(found, by)
+                kept = found.End
+            }
+        )
+        out + slice(value, kept, text.ByteLen(value))
+    }
+
+    // Puts what a function returns in place of every match.
+    fn ReplaceWith(self, value String, make fn(Match) String) String {
+        var out = ""
+        var kept u64 = 0
+        self.Each(
+            value,
+            fn(found Match) void capture(value, make, &out, &kept) {
+                out += slice(value, kept, found.Start) + make(found)
+                kept = found.End
+            }
+        )
+        out + slice(value, kept, text.ByteLen(value))
+    }
+
+    // Cuts a text at every match, and leaves the matches out.
+    fn Split(self, value String) vec.Vec<String> {
+        var out = vec.New<String>()
+        var kept u64 = 0
+        self.Each(value, fn(found Match) void capture(value, &out, &kept) {
+            // An empty match at either end parts nothing.
+            const empty = found.Start == found.End
+            const edge = found.Start == 0 || found.End == text.ByteLen(value)
+            if !empty || !edge {
+                out.Push(slice(value, kept, found.Start))
+                kept = found.End
+            }
+        })
+        out.Push(slice(value, kept, text.ByteLen(value)))
+        out
+    }
+
+    // Writes a replacement for one match.
+    fn filled(self, found Match, by String) String {
+        const size = text.ByteLen(by)
+        var out = ""
+        var kept u64 = 0
+        var at u64 = 0
+        while at < size {
+            if byteOf(by, at) != 36 {
+                at += 1
+                continue
+            }
+            const name = nameIn(by, at + 1)
+            if name.end == at + 1 {
+                at += 1
+                continue
+            }
+            out += slice(by, kept, at)
+            if name.dollar {
+                out += "$"
+            } else {
+                out += self.taken(found, name.name)
+            }
+            at = name.end
+            kept = at
+        }
+        out + slice(by, kept, size)
+    }
+
+    fn taken(self, found Match, name String) String {
+        const index = parse.Usize(name) else {
+            const named = self.Named(found, name) else {
+                return ""
+            }
+            return named
+        }
+        const group = found.Group(index) else {
+            return ""
+        }
+        group
+    }
+}
+
+struct reference {
+    name String
+    end u64
+    dollar bool
+}
+
+// Reads the name after a dollar sign. It ends where it starts when there is
+// none.
+fn nameIn(value String, start u64) reference {
+    if byteOf(value, start) == 36 {
+        return reference { name = "" end = start + 1 dollar = true }
+    }
+    const braced = byteOf(value, start) == 123
+    const first = start + 1 if braced else start
+    var at = first
+    while isWord(byteOf(value, at)) {
+        at += 1
+    }
+    const name = slice(value, first, at)
+    if at == first || (braced && byteOf(value, at) != 125) {
+        return reference { name = "" end = start dollar = false }
+    }
+    if braced {
+        at += 1
+    }
+    reference { name = name end = at dollar = false }
+}
+
+fn copyMatch(found Match) Match {
+    var texts = vec.New<String>()
+    found.texts.Each(fn(at usize, part String) void capture(&texts) {
+        texts.Push(text.Copy(part))
+    })
+    Match {
+        Start = found.Start
+        End = found.End
+        spans = found.spans.Copy()
+        texts = texts
+    }
+}
+
+// Reads an expression in the syntax of RE2, which Go and many others share.
+// The error tells the byte at which it goes wrong.
+fn Compile(expression String) Result<Regex, String> {
+    var from = parser {
+        source = text.Copy(expression)
+        size = text.ByteLen(expression)
+        at = 0
+        wrong = ""
+        depth = 0
+        flags = flags {}
+        parts = parts { numbers = vec.NewWords() }
+        classes = newClasses()
+        names = vec.New<String>()
+        quoting = false
+    }
+    from.names.Push("")
+    // The first part stands for none.
+    discard from.parts.add(0, 0, 0)
+    const whole = from.choice()
+    if !from.failed() && !from.ended() {
+        from.fail("a parenthesis closes no group")
+    }
+    if from.failed() {
+        return .Err("byte " + format.U64(from.at) + ": " + from.wrong)
+    }
+    finish(expression, from, whole)
+}
+
+fn finish(
+    expression String,
+    from parser,
+    whole u64
+) Result<Regex, String> {
+    var firsts = vec.NewWords()
+    firsts.Resize(3, 0)
+    var into = writer {
+        parts = parts { numbers = from.parts.numbers.Copy() }
+        program = program {
+            steps = vec.NewWords()
+            classes = from.classes.copy()
+            slots = from.names.Len() * 2
+            firsts = firsts
+        }
+    }
+    discard into.program.add(stepSave(), 0, 0)
+    into.write(whole)
+    discard into.program.add(stepSave(), 1, 0)
+    discard into.program.add(stepMatch(), 0, 0)
+    if into.full() return .Err("expression is too large")
+    into.program.findFirsts()
+    var names = vec.New<String>()
+    from.names.Each(fn(at usize, name String) void capture(&names) {
+        names.Push(text.Copy(name))
+    })
+    .Ok(Regex {
+        source = text.Copy(expression)
+        program = into.program.copy()
+        names = names
+    })
+}
+
+// Returns an expression that matches a text as it is written.
+fn Escape(value String) String {
+    const size = text.ByteLen(value)
+    var out = ""
+    var kept u64 = 0
+    var at u64 = 0
+    while at < size {
+        const code = slice(value, at, at + 1)
+        if code != "" && text.Contains("\\.+*?()|[]{}^$", code) {
+            out += slice(value, kept, at) + "\\"
+            kept = at
+        }
+        at += 1
+    }
+    out + slice(value, kept, size)
+}

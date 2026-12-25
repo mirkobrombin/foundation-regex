@@ -1,0 +1,492 @@
+package regex
+
+import std.text
+import unicode
+import vec
+
+// The parts of an expression. Each one takes five numbers: what it is, two
+// more that depend on that, its first part and the next one beside it.
+struct parts {
+    numbers vec.Words
+
+    fn add(&self, kind u64, first u64, second u64) u64 {
+        const index = u64.From(self.numbers.Len()) / 5
+        self.numbers.Push(kind)
+        self.numbers.Push(first)
+        self.numbers.Push(second)
+        self.numbers.Push(0)
+        self.numbers.Push(0)
+        index
+    }
+
+    fn at(self, part u64, field u64) u64 {
+        self.numbers.At(usize.From(part * 5 + field))
+    }
+
+    fn set(&self, part u64, field u64, value u64) void {
+        self.numbers.Set(usize.From(part * 5 + field), value)
+    }
+}
+
+// What a part is. The first one of all stands for none.
+fn partEmpty() u64 {
+    1
+}
+
+// One code point, in the first number.
+fn partCode() u64 {
+    2
+}
+
+// A class, by its number.
+fn partClass() u64 {
+    3
+}
+
+// Its parts one after the other.
+fn partSequence() u64 {
+    4
+}
+
+// One of its parts.
+fn partChoice() u64 {
+    5
+}
+
+// A part whose place is kept, by its number.
+fn partGroup() u64 {
+    6
+}
+
+// A part some times over: the least and the most, plus one so that zero is
+// no bound. The most is doubled, and odd when few are preferred.
+fn partRepeat() u64 {
+    7
+}
+
+// A place that must hold, by the number of what it asks.
+fn partAssertion() u64 {
+    8
+}
+
+struct flags {
+    fold bool = false
+    lines bool = false
+    all bool = false
+    lazy bool = false
+}
+
+struct parser {
+    source String
+    size u64
+    at u64
+    wrong String
+    depth i32
+    flags flags
+    parts parts
+    classes classes
+    names vec.Vec<String>
+    // Tells whether a text between `\Q` and `\E` is being read.
+    quoting bool
+
+    fn peek(self) u64 {
+        unicode.CodeAt(self.source, self.at).Value
+    }
+
+    fn take(&self) u64 {
+        const code = unicode.CodeAt(self.source, self.at)
+        self.at += code.Size
+        code.Value
+    }
+
+    fn ended(self) bool {
+        self.at >= self.size
+    }
+
+    fn accept(&self, code u64) bool {
+        if self.ended() || self.peek() != code return false
+        self.at += 1
+        true
+    }
+
+    fn follows(self, part String) bool {
+        const next = text.Slice(
+            self.source,
+            self.at,
+            self.at + text.ByteLen(part)
+        ) else {
+            return false
+        }
+        next == part
+    }
+
+    fn fail(&self, reason String) void {
+        if self.wrong == "" {
+            self.wrong = text.Copy(reason)
+        }
+    }
+
+    fn failed(self) bool {
+        self.wrong != ""
+    }
+
+    // Reads parts that bars separate. The flags set inside end with it.
+    fn choice(&self) u64 {
+        const before = self.flags
+        self.depth += 1
+        if self.depth > 200 {
+            self.fail("groups nest too deeply")
+            return 0
+        }
+        const first = self.sequence()
+        if self.failed() || self.ended() || self.peek() != 124 {
+            self.flags = before
+            self.depth -= 1
+            return first
+        }
+        const out = self.parts.add(partChoice(), 0, 0)
+        self.parts.set(out, 3, first)
+        var last = first
+        while !self.failed() && self.accept(124) {
+            const next = self.sequence()
+            self.parts.set(last, 4, next)
+            last = next
+        }
+        self.flags = before
+        self.depth -= 1
+        out
+    }
+
+    fn sequence(&self) u64 {
+        const out = self.parts.add(partSequence(), 0, 0)
+        var last u64 = 0
+        while !self.failed() && !self.ended() {
+            const code = self.peek()
+            if !self.quoting && (code == 124 || code == 41) {
+                break
+            }
+            const next = self.repeated()
+            if next == 0 {
+                continue
+            }
+            if last == 0 {
+                self.parts.set(out, 3, next)
+            } else {
+                self.parts.set(last, 4, next)
+            }
+            last = next
+        }
+        out
+    }
+
+    fn repeated(&self) u64 {
+        var part u64 = 0
+        if self.quoting {
+            part = self.quoted()
+            if self.quoting return part
+        } else {
+            part = self.atom()
+            if self.quoting return part
+        }
+        var twice = false
+        while !self.failed() && !self.ended() {
+            const start = self.at
+            const bounds = self.bounds()
+            if bounds.least == 0 && bounds.most == 0 return part
+            if part == 0 || twice {
+                self.at = start
+                self.fail("nothing to repeat")
+                return 0
+            }
+            const few = self.accept(63) != self.flags.lazy
+            var most = bounds.most * 2
+            if few {
+                most += 1
+            }
+            const outer = self.parts.add(partRepeat(), bounds.least, most)
+            self.parts.set(outer, 3, part)
+            part = outer
+            twice = true
+        }
+        part
+    }
+
+    // Reads how often a part may come, each count plus one. Both are zero
+    // when nothing says so, and the most is zero without a bound.
+    fn bounds(&self) bounds {
+        if self.accept(42) return bounds { least = 1 most = 0 }
+        if self.accept(43) return bounds { least = 2 most = 0 }
+        if self.accept(63) return bounds { least = 1 most = 2 }
+        const start = self.at
+        if !self.accept(123) return bounds { least = 0 most = 0 }
+        const least = self.count()
+        var most = least
+        if least > 0 && self.accept(44) {
+            most = self.count()
+        }
+        if least == 0 || !self.accept(125) {
+            // A brace that does not count is a plain one.
+            self.at = start
+            return bounds { least = 0 most = 0 }
+        }
+        if least > 1001 || most > 1001 || (most > 0 && most < least) {
+            self.fail("bad repeat count")
+        }
+        bounds { least = least most = most }
+    }
+
+    // Reads a count and returns it plus one, or zero when there is none.
+    fn count(&self) u64 {
+        const start = self.at
+        var value u64 = 0
+        while !self.ended() && isDigit(self.peek()) {
+            if value < 10000 {
+                value = value * 10 + self.peek() - 48
+            }
+            self.at += 1
+        }
+        if self.at == start return 0
+        const first = text.ByteAt(self.source, start) else {
+            return 0
+        }
+        if first == 48 && self.at > start + 1 return 0
+        value + 1
+    }
+
+    // Reads one part. Zero means that only flags were set.
+    fn atom(&self) u64 {
+        const start = self.at
+        const code = self.take()
+        if code == 40 return self.group()
+        if code == 91 return self.class()
+        if code == 46 return self.classPart(self.classes.any(self.flags.all))
+        if code == 94 {
+            return self.edge(assertStart(), assertLine())
+        }
+        if code == 36 {
+            return self.edge(assertEnd(), assertLineEnd())
+        }
+        if code == 92 return self.escape()
+        if code == 42 || code == 43 || code == 63 {
+            self.at = start
+            self.fail("nothing to repeat")
+            return 0
+        }
+        self.codePart(code)
+    }
+
+    // Adds what asks for the edge of the text, or of a line.
+    fn edge(&self, whole u64, line u64) u64 {
+        if self.flags.lines return self.parts.add(partAssertion(), line, 0)
+        self.parts.add(partAssertion(), whole, 0)
+    }
+
+    fn classPart(&self, class usize) u64 {
+        self.parts.add(partClass(), u64.From(class), 0)
+    }
+
+    fn codePart(&self, code u64) u64 {
+        if self.flags.fold {
+            const mates = self.classes.mates(code)
+            if mates > 0 return self.classPart(mates - 1)
+        }
+        self.parts.add(partCode(), code, 0)
+    }
+
+    fn group(&self) u64 {
+        var number u64 = 0
+        if self.accept(63) {
+            const name = self.groupName()
+            if self.failed() return 0
+            if name == "" return self.flagged()
+            number = self.named(name)
+        } else {
+            number = self.named("")
+        }
+        self.closeGroup(number)
+    }
+
+    fn closeGroup(&self, number u64) u64 {
+        const inner = self.choice()
+        if !self.accept(41) {
+            self.fail("group is not closed")
+        }
+        if number == 0 return inner
+        const out = self.parts.add(partGroup(), number, 0)
+        self.parts.set(out, 3, inner)
+        out
+    }
+
+    fn named(&self, name String) u64 {
+        self.names.Push(text.Copy(name))
+        u64.From(self.names.Len()) - 1
+    }
+
+    // Reads the name of a group, empty when flags come instead.
+    fn groupName(&self) String {
+        const long = self.follows("P<")
+        if !long && !self.follows("<") return ""
+        self.at += 2 if long else 1
+        const start = self.at
+        while !self.ended() && isWord(self.peek()) {
+            self.at += 1
+        }
+        const name = text.Slice(self.source, start, self.at) else {
+            return ""
+        }
+        if name == "" || !self.accept(62) {
+            self.fail("bad group name")
+        }
+        var known = false
+        self.names.Each(fn(at usize, other String) void capture(name, &known) {
+            known = known || other == name
+        })
+        if known {
+            self.fail("two groups have the same name")
+        }
+        name
+    }
+
+    // Reads flags, for the rest of the group or for one of their own.
+    fn flagged(&self) u64 {
+        const before = self.flags
+        var on = true
+        var any = false
+        while !self.failed() && !self.ended() {
+            const code = self.take()
+            if code == 58 || code == 41 {
+                if !on && !any {
+                    self.fail("bad flags")
+                }
+                if code == 41 return 0
+                const inner = self.closeGroup(0)
+                self.flags = before
+                return inner
+            }
+            if code == 45 && on {
+                on = false
+                any = false
+                continue
+            }
+            any = true
+            if !self.setFlag(code, on) {
+                self.fail("bad flags")
+            }
+        }
+        self.fail("group is not closed")
+        0
+    }
+
+    fn setFlag(&self, code u64, on bool) bool {
+        if code == 105 {
+            self.flags.fold = on
+            return true
+        }
+        if code == 109 {
+            self.flags.lines = on
+            return true
+        }
+        if code == 115 {
+            self.flags.all = on
+            return true
+        }
+        if code == 85 {
+            self.flags.lazy = on
+            return true
+        }
+        false
+    }
+
+    fn escape(&self) u64 {
+        if self.ended() {
+            self.fail("expression ends in a backslash")
+            return 0
+        }
+        const code = self.peek()
+        const asked = assertionOf(code)
+        if asked > 0 {
+            self.at += 1
+            return self.parts.add(partAssertion(), asked, 0)
+        }
+        if code == 81 {
+            self.at += 1
+            self.quoting = !self.closeQuote()
+            return 0
+        }
+        var items = newItems()
+        if self.classEscape(&items) {
+            return self.classPart(self.classes.keep(items, self.flags.fold))
+        }
+        self.codePart(self.codeEscape())
+    }
+
+    // Reads a code point that stands for itself. Only the last one before
+    // the `\E` can be repeated.
+    fn quoted(&self) u64 {
+        const part = self.codePart(self.take())
+        self.quoting = !self.closeQuote()
+        part
+    }
+
+    fn closeQuote(&self) bool {
+        if !self.follows("\\E") return self.ended()
+        self.at += 2
+        true
+    }
+}
+
+struct bounds {
+    least u64
+    most u64
+}
+
+@total
+fn isDigit(code u64) bool
+ensures result == (code >= 48 && code <= 57)
+{
+    if code < 48 || code > 57 return false
+    true
+}
+
+// Reports whether a code point is a letter, digit or underscore of ASCII.
+@total
+fn isWord(code u64) bool
+ensures !result || code < 128
+{
+    if isDigit(code) return true
+    if code >= 65 && code <= 90 return true
+    if code >= 97 && code <= 122 return true
+    code == 95
+}
+
+fn assertStart() u64 {
+    1
+}
+
+fn assertEnd() u64 {
+    2
+}
+
+fn assertLine() u64 {
+    3
+}
+
+fn assertLineEnd() u64 {
+    4
+}
+
+fn assertWord() u64 {
+    5
+}
+
+fn assertInside() u64 {
+    6
+}
+
+fn assertionOf(code u64) u64 {
+    if code == 65 return assertStart()
+    if code == 122 return assertEnd()
+    if code == 98 return assertWord()
+    if code == 66 return assertInside()
+    0
+}

@@ -1,0 +1,496 @@
+package regex
+
+import std.text
+import unicode
+import vec
+
+// What a class holds, two numbers for each part: a range, or a property
+// marked by a first number past all code points.
+struct items {
+    numbers vec.Words
+
+    fn range(&self, first u64, last u64) void {
+        self.numbers.Push(first)
+        self.numbers.Push(last)
+    }
+
+    // Adds a property, or everything without it. Its kind is 1 for a group
+    // of categories, 2 for one category and 3 for a script.
+    fn property(&self, kind u64, negated bool, tag u64) void {
+        const sign u64 = 1 if negated else 0
+        self.numbers.Push(2000000 + kind * 2 + sign)
+        self.numbers.Push(tag)
+    }
+
+    fn has(self, code u64) bool {
+        var index usize = 0
+        while index < self.numbers.Len() {
+            const first = self.numbers.At(index)
+            const last = self.numbers.At(index + 1)
+            if first < 2000000 {
+                if code >= first && code <= last return true
+            } else {
+                const without = first % 2 == 1
+                const kind = (first - 2000000) / 2
+                if hasProperty(code, kind, last) != without return true
+            }
+            index += 2
+        }
+        false
+    }
+
+    // Adds everything the ranges leave out. Only used on ranges.
+    fn addOthers(&self, others items) void {
+        var next u64 = 0
+        var index usize = 0
+        while index < others.numbers.Len() {
+            const first = others.numbers.At(index)
+            if first > next {
+                self.range(next, first - 1)
+            }
+            next = others.numbers.At(index + 1) + 1
+            index += 2
+        }
+        self.range(next, 1114111)
+    }
+}
+
+fn newItems() items {
+    items { numbers = vec.NewWords() }
+}
+
+// Packs up to eight letters into a number, so that names can be compared
+// where they are used for every code point.
+fn tagOf(name String) u64 {
+    var out u64 = 0
+    var at u64 = 0
+    while at < text.ByteLen(name) && at < 8 {
+        const code = text.ByteAt(name, at) else {
+            return out
+        }
+        out = out * 256 + code
+        at += 1
+    }
+    out
+}
+
+fn hasProperty(code u64, kind u64, tag u64) bool {
+    if kind == 3 return tagOf(unicode.ScriptTag(code)) == tag
+    const category = tagOf(unicode.Category(code))
+    if kind == 2 return category == tag
+    category / 256 == tag
+}
+
+// The classes of an expression. The first 128 answers of each are kept in
+// two numbers.
+struct classes {
+    all vec.Vec<items>
+    negated vec.Words
+    quick vec.Words
+
+    fn add(&self, items items, negated bool) usize {
+        const index = self.all.Len()
+        var part u64 = 0
+        while part < 2 {
+            var bits u64 = 0
+            var at u64 = 0
+            while at < 64 {
+                if items.has(part * 64 + at) != negated {
+                    bits = bits | (1 << at)
+                }
+                at += 1
+            }
+            self.quick.Push(bits)
+            part += 1
+        }
+        self.all.Push(items { numbers = items.numbers.Copy() })
+        self.negated.Push(1 if negated else 0)
+        index
+    }
+
+    fn keep(&self, items items, fold bool) usize {
+        if !fold return self.add(items, false)
+        self.add(folded(items), false)
+    }
+
+    fn copy(self) classes {
+        var all = vec.New<items>()
+        self.all.Each(fn(at usize, one items) void capture(&all) {
+            all.Push(items { numbers = one.numbers.Copy() })
+        })
+        classes {
+            all = all
+            negated = self.negated.Copy()
+            quick = self.quick.Copy()
+        }
+    }
+
+    // Returns the class of any code point, or of any but a line feed.
+    fn any(&self, all bool) usize {
+        var items = newItems()
+        if all {
+            items.range(0, 1114111)
+        } else {
+            items.range(0, 9)
+            items.range(11, 1114111)
+        }
+        self.add(items, false)
+    }
+
+    // Returns the number of the class of a code point in any case, plus one,
+    // or zero when it has one form only.
+    fn mates(&self, code u64) usize {
+        var one = newItems()
+        one.range(code, code)
+        const all = folded(one)
+        if all.numbers.Len() == 2 return 0
+        self.add(all, false) + 1
+    }
+
+    fn has(self, class usize, code u64) bool {
+        if code < 128 {
+            const bits = self.quick.At(class * 2 + usize.From(code / 64))
+            return ((bits >> (code % 64)) & 1) == 1
+        }
+        var found = false
+        discard self.all.Visit(
+            class,
+            fn(items items) void capture(code, &found) {
+                found = items.has(code)
+            }
+        )
+        found != (self.negated.At(class) == 1)
+    }
+}
+
+fn newClasses() classes {
+    classes {
+        all = vec.New<items>()
+        negated = vec.NewWords()
+        quick = vec.NewWords()
+    }
+}
+
+// Returns what a class holds with every other case of it.
+fn folded(source items) items {
+    var out = items { numbers = source.numbers.Copy() }
+    // First the forms all others lead to, then all that lead to those.
+    var forms = newItems()
+    unicode.EachFold(fn(code u64, fold u64) void capture(source, &forms) {
+        if source.has(code) || source.has(fold) {
+            const last = forms.numbers.Len()
+            if last == 0 || forms.numbers.At(last - 1) != fold {
+                forms.range(fold, fold)
+            }
+        }
+    })
+    if forms.numbers.Len() == 0 return out
+    unicode.EachFold(fn(code u64, fold u64) void capture(source, forms, &out) {
+        if forms.has(fold) {
+            if !source.has(code) {
+                out.range(code, code)
+            }
+            if !out.has(fold) {
+                out.range(fold, fold)
+            }
+        }
+    })
+    out
+}
+
+methods parser {
+    // Reads a class in brackets.
+    fn class(&self) u64 {
+        const negated = self.accept(94)
+        var items = newItems()
+        var first = true
+        while !self.failed() && (first || self.peek() != 93) {
+            if self.ended() {
+                break
+            }
+            first = false
+            self.classItem(&items)
+        }
+        if !self.accept(93) {
+            self.fail("class is not closed")
+        }
+        if self.failed() return 0
+        if self.flags.fold {
+            const all = folded(items)
+            return self.classPart(self.classes.add(all, negated))
+        }
+        self.classPart(self.classes.add(items, negated))
+    }
+
+    // Reads a named class, a range or one code point.
+    fn classItem(&self, &items items) void {
+        if self.follows("[:") && self.namedClass(&items) return
+        if self.peek() == 92 {
+            self.at += 1
+            if self.classEscape(&items) return
+            self.at -= 1
+        }
+        self.classRange(&items)
+    }
+
+    fn classRange(&self, &items items) void {
+        const first = self.classCode()
+        var last = first
+        if self.follows("-") && !self.follows("-]") {
+            self.at += 1
+            last = self.classCode()
+        }
+        if last < first {
+            self.fail("range runs backwards")
+        }
+        items.range(first, last)
+    }
+
+    fn classCode(&self) u64 {
+        if self.ended() {
+            self.fail("class is not closed")
+            return 0
+        }
+        const code = self.take()
+        if code != 92 return code
+        self.codeEscape()
+    }
+
+    // Reads the name of a class of ASCII such as `[:alpha:]`.
+    fn namedClass(&self, &items items) bool {
+        const after = text.Slice(self.source, self.at + 2, self.size) else {
+            return false
+        }
+        const end = text.Find(after, ":]") else {
+            return false
+        }
+        const whole = text.Slice(after, 0, end) else {
+            return false
+        }
+        const negated = text.StartsWith(whole, "^")
+        var name = text.Copy(whole)
+        if negated {
+            const rest = text.Slice(whole, 1, end) else {
+                return false
+            }
+            name = rest
+        }
+        var found = newItems()
+        asciiClass(name, &found)
+        if found.numbers.Len() == 0 {
+            self.fail("unknown class name")
+            return true
+        }
+        addItems(&items, found, negated)
+        self.at += end + 4
+        true
+    }
+
+    // Reads the letter of a class such as `d` or `pL`, after the backslash.
+    // Returns false, having read nothing, when another escape comes.
+    fn classEscape(&self, &items items) bool {
+        const code = self.peek()
+        if code == 112 || code == 80 {
+            self.at += 1
+            self.property(code == 80, &items)
+            return true
+        }
+        const lower = code | 32
+        if lower != 100 && lower != 115 && lower != 119 return false
+        self.at += 1
+        var found = newItems()
+        const name = "word" if lower == 119 else "digit"
+        asciiClass("perl" if lower == 115 else name, &found)
+        addItems(&items, found, code != lower)
+        true
+    }
+
+    fn property(&self, outside bool, &items items) void {
+        var name = ""
+        if self.accept(123) {
+            const start = self.at
+            while !self.ended() && self.peek() != 125 {
+                discard self.take()
+            }
+            const long = text.Slice(self.source, start, self.at) else {
+                return
+            }
+            name = long
+            if !self.accept(125) {
+                self.fail("property is not closed")
+            }
+        } else {
+            const start = self.at
+            discard self.take()
+            const short = text.Slice(self.source, start, self.at) else {
+                return
+            }
+            name = short
+        }
+        const inverted = text.StartsWith(name, "^")
+        if inverted {
+            const rest = text.Slice(name, 1, text.ByteLen(name)) else {
+                return
+            }
+            name = rest
+        }
+        addProperty(&items, name, inverted != outside)
+        if items.numbers.Len() == 0 {
+            self.fail("unknown property")
+        }
+    }
+
+    // Reads the escape of one code point, after the backslash.
+    fn codeEscape(&self) u64 {
+        if self.ended() {
+            self.fail("expression ends in a backslash")
+            return 0
+        }
+        const code = self.take()
+        if code == 120 return self.hexadecimal()
+        if code >= 48 && code <= 55 return self.octal(code)
+        const control = controlOf(code)
+        if control > 0 return control
+        if code >= 128 || (isWord(code) && code != 95) {
+            self.fail("unknown escape")
+        }
+        code
+    }
+
+    fn octal(&self, first u64) u64 {
+        if first != 48 && (self.ended() || !within(self.peek(), 48, 55)) {
+            self.fail("unknown escape")
+            return 0
+        }
+        var value = first - 48
+        var read = 1
+        while read < 3 && !self.ended() && within(self.peek(), 48, 55) {
+            value = value * 8 + self.peek() - 48
+            self.at += 1
+            read += 1
+        }
+        value
+    }
+
+    fn hexadecimal(&self) u64 {
+        const long = self.accept(123)
+        var value u64 = 0
+        var read = 0
+        while !self.ended() && (long || read < 2) {
+            const digit = hexValue(self.peek())
+            if digit == 16 || value > 1114111 {
+                break
+            }
+            value = value * 16 + digit
+            self.at += 1
+            read += 1
+        }
+        var closed = read == 2
+        if long {
+            closed = self.accept(125)
+        }
+        if !closed || read == 0 || value > 1114111 {
+            self.fail("bad hexadecimal escape")
+            return 0
+        }
+        value
+    }
+}
+
+@total
+fn within(value u64, first u64, last u64) bool
+ensures result == (value >= first && value <= last)
+{
+    if value < first || value > last return false
+    true
+}
+
+@total
+fn hexValue(code u64) u64
+ensures result <= 16
+{
+    if code >= 48 && code <= 57 return code - 48
+    if code >= 65 && code <= 70 return code - 55
+    if code >= 97 && code <= 102 return code - 87
+    16
+}
+
+fn controlOf(code u64) u64 {
+    if code == 110 return 10
+    if code == 116 return 9
+    if code == 114 return 13
+    if code == 102 return 12
+    if code == 118 return 11
+    if code == 97 return 7
+    0
+}
+
+fn addItems(&into items, from items, negated bool) void {
+    if negated {
+        into.addOthers(from)
+        return
+    }
+    var index usize = 0
+    while index < from.numbers.Len() {
+        into.range(from.numbers.At(index), from.numbers.At(index + 1))
+        index += 2
+    }
+}
+
+fn addProperty(&items items, name String, negated bool) void {
+    const size = text.ByteLen(name)
+    if name == "Any" {
+        if !negated {
+            items.range(0, 1114111)
+        }
+        return
+    }
+    if size == 1 && text.Contains("CLMNPSZ", name) {
+        items.property(1, negated, tagOf(name))
+        return
+    }
+    if size == 2 {
+        const known = "LuLlLtLmLoMnMcMeNdNlNoPcPdPsPePiPfPoSmScSkSoZsZlZp" +
+            "CcCfCsCo"
+        const at = text.Find(known, name) else {
+            return
+        }
+        if at % 2 == 0 {
+            items.property(2, negated, tagOf(name))
+        }
+        return
+    }
+    const tag = unicode.FindScript(name) else {
+        return
+    }
+    items.property(3, negated, tagOf(tag))
+}
+
+// Adds the ranges of a class of ASCII in rising order, and nothing when no
+// class has the name.
+fn asciiClass(name String, &into items) void {
+    // Each range is two bytes in hexadecimal.
+    const known = " alnum 3039415a617a alpha 415a617a ascii 007f blank " +
+        "09092020 cntrl 001f7f7f digit 3039 graph 217e lower 617a print " +
+        "207e punct 212f3a405b607b7e space 090d2020 upper 415a word " +
+        "3039415a5f5f617a xdigit 303941466166 perl 090a0c0d2020 "
+    const found = text.Find(known, " " + name + " ") else {
+        return
+    }
+    var at = found + text.ByteLen(name) + 2
+    while byteOf(known, at) != 32 {
+        into.range(hexByte(known, at), hexByte(known, at + 2))
+        at += 4
+    }
+}
+
+fn byteOf(value String, at u64) u64 {
+    const code = text.ByteAt(value, at) else {
+        return 0
+    }
+    code
+}
+
+fn hexByte(value String, at u64) u64 {
+    hexValue(byteOf(value, at)) * 16 + hexValue(byteOf(value, at + 1))
+}

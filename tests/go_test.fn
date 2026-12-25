@@ -1,0 +1,104 @@
+package regex
+
+import std.bytes
+import std.format
+import std.fs
+import std.text
+import vec
+
+fn fromHex(value String) String {
+    const size = text.ByteLen(value)
+    const made = bytes.NewBuilder(size + 1) else {
+        panic("out of memory")
+    }
+    var builder = made
+    var at u64 = 0
+    while at + 1 < size {
+        builder.WriteByte(hexByte(value, at)) else {
+            panic("out of memory")
+        }
+        at += 2
+    }
+    const data = builder.Finish() else {
+        panic("out of memory")
+    }
+    const out = data.Text() else {
+        panic("not text")
+    }
+    out
+}
+
+fn shownPlace(found Match, index usize) String {
+    if index * 2 >= found.spans.Len() return ""
+    if found.spans.At(index * 2) == 0 return "-1,-1"
+    const span = found.Span(index)
+    format.U64(span.Start) + "," + format.U64(span.End)
+}
+
+fn shown(expression Regex, value String) String {
+    var out = ""
+    expression.Each(value, fn(found Match) void capture(expression, &out) {
+        if out != "" {
+            out += ","
+        }
+        out += "[" + shownPlace(found, 0)
+        var index usize = 1
+        while index <= expression.Groups() {
+            out += "," + shownPlace(found, index)
+            index += 1
+        }
+        out += "]"
+    })
+    "[" + out + "]"
+}
+
+fn check(source String, value String, want String) void {
+    match Compile(source) {
+        Ok(expression): {
+            const got = shown(expression, value)
+            if got != want {
+                panic(source + " in " + value + ": " + got + ", not " + want)
+            }
+            expect(expression.IsMatch(value) == (want != "[]"))
+        }
+        Err(reason): {
+            if want != "bad" {
+                panic(source + ": " + reason)
+            }
+        }
+    }
+}
+
+test "matches are those of Go" {
+    const content = fs.ReadTextSync("testdata/go.txt", 4194304) else {
+        panic("cannot read the vectors")
+    }
+    const size = text.ByteLen(content)
+    var cells = vec.New<String>()
+    var start u64 = 0
+    var at u64 = 0
+    var seen = 0
+    while at < size {
+        const code = byteOf(content, at)
+        if code == 32 || code == 10 {
+            cells.Push(slice(content, start, at))
+            start = at + 1
+        }
+        if code == 10 {
+            const source = cells.At(0, fromHex) else {
+                panic("cell")
+            }
+            const value = cells.At(1, fromHex) else {
+                panic("cell")
+            }
+            const want = cells.At(2, text.Copy) else {
+                panic("cell")
+            }
+            check(source, value, want)
+            cells.Clear()
+            seen += 1
+        }
+        at += 1
+    }
+    expect(seen > 10000)
+}
