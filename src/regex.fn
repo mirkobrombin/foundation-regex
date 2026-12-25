@@ -204,31 +204,33 @@ struct Regex {
     // for a dollar sign. A name goes on as long as letters, digits and
     // underscores do.
     fn Replace(self, value String, by String) String {
-        var out = ""
+        var out = vec.NewText()
         var kept u64 = 0
         self.Each(
             value,
             fn(found Match) void capture(self, value, by, &out, &kept) {
-                out += slice(value, kept, found.Start) +
-                    self.filled(found, by)
+                out.Add(slice(value, kept, found.Start))
+                out.Add(self.filled(found, by))
                 kept = found.End
             }
         )
-        out + slice(value, kept, text.ByteLen(value))
+        out.Add(slice(value, kept, text.ByteLen(value)))
+        out.Take()
     }
 
     // Puts what a function returns in place of every match.
     fn ReplaceWith(self, value String, make fn(Match) String) String {
-        var out = ""
+        var out = vec.NewText()
         var kept u64 = 0
         self.Each(
             value,
             fn(found Match) void capture(value, make, &out, &kept) {
-                out += slice(value, kept, found.Start) + make(found)
+                out.Add(slice(value, kept, found.Start) + make(found))
                 kept = found.End
             }
         )
-        out + slice(value, kept, text.ByteLen(value))
+        out.Add(slice(value, kept, text.ByteLen(value)))
+        out.Take()
     }
 
     // Cuts a text at every match, and leaves the matches out.
@@ -395,16 +397,17 @@ fn finish(
 // Returns an expression that matches a text as it is written.
 fn Escape(value String) String {
     const size = text.ByteLen(value)
-    var out = ""
+    var out = vec.NewText()
     var kept u64 = 0
     var at u64 = 0
     while at < size {
         const code = slice(value, at, at + 1)
         if code != "" && text.Contains("\\.+*?()|[]{}^$", code) {
-            out += slice(value, kept, at) + "\\"
+            out.Add(slice(value, kept, at) + "\\")
             kept = at
         }
         at += 1
     }
-    out + slice(value, kept, size)
+    out.Add(slice(value, kept, size))
+    out.Take()
 }
