@@ -102,3 +102,35 @@ test "matches are those of Go" {
     }
     expect(seen > 10000)
 }
+
+fn matchesAll(source String, value String) bool {
+    const expression = Compile("^" + source + "+$") else reason {
+        panic(source + ": " + reason)
+    }
+    expression.IsMatch(value)
+}
+
+test "properties have long names too" {
+    const names = categoryNames()
+    var at usize = 0
+    while at < 74 {
+        discard matchesAll("\\p{" + names[at] + "}", "a")
+        at += 2
+    }
+    expect(matchesAll("\\p{Letter}", "aπ") && !matchesAll("\\p{Letter}", "1"))
+    expect(matchesAll("\\p{General_Category=Uppercase_Letter}", "AΠ"))
+    expect(matchesAll("\\P{gc=Nd}", "ab") && matchesAll("\\p{digit}", "1٣"))
+    expect(matchesAll("\\p{Script=Greek}", "πα"))
+    expect(!matchesAll("\\p{sc=Greek}", "a"))
+    expect(!matchesAll("\\P{Any}", "a") && matchesAll("[b\\P{Any}]", "b"))
+    const wrong = [
+        "\\p{letter}", "\\p{Kind=L}", "\\p{=L}", "\\p{Script=}",
+        "[a\\p{No_Such}]", "[a\\pQ]"
+    ]
+    for source in wrong {
+        match Compile(source) {
+            Ok(expression): panic("took " + source)
+            Err(reason): expect(reason != "")
+        }
+    }
+}

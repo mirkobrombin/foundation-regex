@@ -322,10 +322,10 @@ methods parser {
         } else {
             const start = self.at
             discard self.take()
-            const short = text.Slice(self.source, start, self.at) else {
+            const letter = text.Slice(self.source, start, self.at) else {
                 return
             }
-            name = short
+            name = letter
         }
         const inverted = text.StartsWith(name, "^")
         if inverted {
@@ -334,8 +334,8 @@ methods parser {
             }
             name = rest
         }
-        addProperty(&items, name, inverted != outside)
-        if items.numbers.Len() == 0 {
+        const short = shortName(name)
+        if !addProperty(&items, short, inverted != outside) {
             self.fail("unknown property")
         }
     }
@@ -437,33 +437,34 @@ fn addItems(&into items, from items, negated bool) void {
     }
 }
 
-fn addProperty(&items items, name String, negated bool) void {
+// Adds a property, or returns false when no property has the name.
+fn addProperty(&items items, name String, negated bool) bool {
     const size = text.ByteLen(name)
     if name == "Any" {
         if !negated {
             items.range(0, 1114111)
         }
-        return
+        return true
     }
     if size == 1 && text.Contains("CLMNPSZ", name) {
         items.property(1, negated, tagOf(name))
-        return
+        return true
     }
     if size == 2 {
         const known = "LuLlLtLmLoMnMcMeNdNlNoPcPdPsPePiPfPoSmScSkSoZsZlZp" +
             "CcCfCsCo"
         const at = text.Find(known, name) else {
-            return
+            return false
         }
-        if at % 2 == 0 {
-            items.property(2, negated, tagOf(name))
-        }
-        return
+        if at % 2 != 0 return false
+        items.property(2, negated, tagOf(name))
+        return true
     }
     const tag = unicode.FindScript(name) else {
-        return
+        return false
     }
     items.property(3, negated, tagOf(tag))
+    true
 }
 
 // Adds the ranges of a class of ASCII in rising order, and nothing when no

@@ -17,7 +17,8 @@ and looking ahead.
 - `Escape` makes an expression that matches a text as it is written.
 
 Texts are read as Unicode: `.` takes one code point, `(?i)` knows every script and `\p{Greek}` or
-`\p{Lu}` name scripts and categories. `\d`, `\s`, `\w` and `\b` are about ASCII, as in RE2.
+`\p{Lu}` name scripts and categories. Long names such as `\p{Uppercase_Letter}` and
+`\p{Script=Greek}` work too. `\d`, `\s`, `\w` and `\b` are about ASCII, as in RE2.
 
 ## Use
 

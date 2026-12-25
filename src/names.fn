@@ -1,0 +1,51 @@
+package regex
+
+import std.text
+
+// The long names of the general categories, each before its short one.
+fn categoryNames() [74]String {
+    [
+        "Letter", "L", "Uppercase_Letter", "Lu",
+        "Lowercase_Letter", "Ll", "Titlecase_Letter", "Lt",
+        "Modifier_Letter", "Lm", "Other_Letter", "Lo", "Mark", "M",
+        "Combining_Mark", "M", "Nonspacing_Mark", "Mn", "Spacing_Mark", "Mc",
+        "Enclosing_Mark", "Me", "Number", "N", "Decimal_Number", "Nd",
+        "digit", "Nd", "Letter_Number", "Nl", "Other_Number", "No",
+        "Punctuation", "P", "punct", "P", "Connector_Punctuation", "Pc",
+        "Dash_Punctuation", "Pd", "Open_Punctuation", "Ps",
+        "Close_Punctuation", "Pe", "Initial_Punctuation", "Pi",
+        "Final_Punctuation", "Pf", "Other_Punctuation", "Po", "Symbol", "S",
+        "Math_Symbol", "Sm", "Currency_Symbol", "Sc", "Modifier_Symbol", "Sk",
+        "Other_Symbol", "So", "Separator", "Z", "Space_Separator", "Zs",
+        "Line_Separator", "Zl", "Paragraph_Separator", "Zp", "Control", "Cc",
+        "Format", "Cf", "Private_Use", "Co"
+    ]
+}
+
+// Returns the short name of a property, which may be written as
+// `General_Category=Letter` or `Script=Greek`.
+fn shortName(name String) String {
+    var value = text.Copy(name)
+    match text.Find(name, "=") {
+        Some(at): {
+            const kind = text.Slice(name, 0, at) else {
+                return ""
+            }
+            const isKnown = kind == "General_Category" || kind == "gc" ||
+                kind == "Script" || kind == "sc"
+            if !isKnown return ""
+            const rest = text.Slice(name, at + 1, text.ByteLen(name)) else {
+                return ""
+            }
+            value = rest
+        }
+        None: {}
+    }
+    const names = categoryNames()
+    var at usize = 0
+    while at < 74 {
+        if names[at] == value return text.Copy(names[at + 1])
+        at += 2
+    }
+    value
+}
