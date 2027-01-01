@@ -9,13 +9,15 @@ fn mixed(seed u64, count usize) String {
     const letters = "aab b1-cdé\n"
     var state = seed
     var out = vec.NewText()
-    for index in 0..count {
+    var index usize = 0
+    while index < count {
         state = (state * 1103515245 + 12345 + u64.From(index)) % 2147483648
         const at = (state / 65536) % 11
         out.Add(slice(letters, at, at + 1))
         if at == 8 {
             out.Add("é")
         }
+        index += 1
     }
     out.Take()
 }
@@ -34,8 +36,10 @@ fn listed(expression Regex, value String, used bool) String {
         if !seek(expression.program, value, at, &way, &left, &right, &table) {
             break
         }
-        for slot in 0..slots {
+        var slot usize = 0
+        while slot < slots {
             out.Add(format.U64(way.found.At(slot)) + " ")
+            slot += 1
         }
         out.Add("\n")
         const end = way.found.At(1) - 1

@@ -59,8 +59,10 @@ struct table {
         self.matched.Resize(0, 0)
         self.known.Resize(0, 0)
         self.turns.Resize(0, 0)
-        for index in 0..self.owners.Len() {
+        var index usize = 0
+        while index < self.owners.Len() {
             self.owners.Set(index, 0)
+            index += 1
         }
     }
 
@@ -119,9 +121,11 @@ struct table {
     }
 
     fn same(self, state usize) bool {
-        for thread in 0..self.size(state) {
+        var thread usize = 0
+        while thread < self.size(state) {
             const step = u64.From(self.step(state, thread))
             if step != self.next.At(thread * 3) return false
+            thread += 1
         }
         true
     }
@@ -135,13 +139,15 @@ struct table {
         const count = self.next.Len() / 3
         var fresh u64 = 2
         self.turns.Push(thread)
-        for index in 0..count {
+        var index usize = 0
+        while index < count {
             const parent = self.next.At(index * 3 + 1)
             if parent != 0 {
                 fresh = 0
             }
             self.turns.Push(parent)
             self.turns.Push(self.next.At(index * 3 + 2))
+            index += 1
         }
         const ended u64 = 1 if thread > 0 else 0
         u64.From(state) * 4294967296 + u64.From(start) * 4 + fresh + ended
@@ -157,8 +163,10 @@ struct table {
     }
 
     fn forget(&self) void {
-        for step in 0..self.seen.Len() {
+        var step usize = 0
+        while step < self.seen.Len() {
             self.seen.Set(step, 0)
+            step += 1
         }
     }
 
@@ -168,7 +176,8 @@ struct table {
         self.forget()
         var matched = self.matched.At(state)
         var ended u64 = 0
-        for thread in 0..self.size(state) {
+        var thread usize = 0
+        while thread < self.size(state) {
             const step = self.step(state, thread)
             if program.kind(step) == stepMatch() {
                 ended = u64.From(thread) + 1
@@ -178,6 +187,7 @@ struct table {
             if program.takes(step, code) {
                 self.reach(program, step + 1, u64.From(thread) + 1)
             }
+            thread += 1
         }
         if matched == 0 {
             self.reach(program, 0, 0)
@@ -236,8 +246,10 @@ struct table {
     // Goes back along the turns from a thread that matched, and finds where
     // each slot was set last.
     fn back(self, &way way) void {
-        for slot in 0..way.found.Len() {
+        var slot usize = 0
+        while slot < way.found.Len() {
             way.found.Set(slot, 0)
+            slot += 1
         }
         var index = self.last
         var from = self.best
@@ -260,11 +272,13 @@ struct table {
 
     // Looks at the end of the text for a thread that has nothing left to take.
     fn finish(&self, program program, state usize) void {
-        for thread in 0..self.size(state) {
+        var thread usize = 0
+        while thread < self.size(state) {
             if program.kind(self.step(state, thread)) == stepMatch() {
                 self.keep(u64.From(thread) + 1)
                 return
             }
+            thread += 1
         }
     }
 
@@ -321,10 +335,12 @@ struct table {
 
 // Sets the slots of a mask that no later turn has set.
 fn mark(mask u64, place u64, &way way) void {
-    for slot in 0..way.found.Len() {
+    var slot usize = 0
+    while slot < way.found.Len() {
         if ((mask >> u64.From(slot)) & 1) == 1 && way.found.At(slot) == 0 {
             way.found.Set(slot, place)
         }
+        slot += 1
     }
 }
 
@@ -380,8 +396,10 @@ fn newTable(program program, size u64) table {
 // what stands beside a place, and the slots fit a number.
 fn tabled(program program) bool {
     if program.slots > 64 return false
-    for step in 0..program.len() {
+    var step usize = 0
+    while step < program.len() {
         if program.kind(step) == stepAssert() return false
+        step += 1
     }
     true
 }
