@@ -1,0 +1,387 @@
+package regex
+
+import std.text
+import unicode
+import vec
+
+// Holds how many numbers a table may take before it starts again.
+fn widest() usize {
+    400000
+}
+
+// The turns of a search that were already taken. A state is the list of the
+// steps that wait, the preferred first. A turn from a state over a code
+// point always leads to the same state, and the places of the groups move in
+// the same way, so each turn is worked out once. It grows with what the text
+// needs and never with every state there could be.
+struct table {
+    // Tells whether the search goes through the table. A short text does not
+    // pay for one.
+    used bool
+    // Holds the start in `steps` of each state, and where the last one ends.
+    states vec.Words
+    steps vec.Words
+    // Tells for each state whether a match was found before it.
+    matched vec.Words
+    // Holds 128 numbers a state, one for the turn over each ASCII code, as
+    // `write` packs it, and zero for one that is not known.
+    known vec.Words
+    // Holds the turns over other codes, each at a place that the state and
+    // the code give, and what it belongs to.
+    wide vec.Words
+    owners vec.Words
+    // Holds for each turn the thread that matched plus one, and for each
+    // thread the one it comes from plus one and the slots that it sets.
+    turns vec.Words
+    // Holds the turns that a search took, each with the place it led to.
+    trace vec.Words
+    // Hold the thread of the best match so far plus one, and the turns before
+    // it.
+    best u64
+    last usize
+    // Used while a turn is worked out.
+    seen vec.Words
+    left vec.Words
+    next vec.Words
+
+    fn size(self, state usize) usize {
+        usize.From(self.states.At(state + 1) - self.states.At(state))
+    }
+
+    fn step(self, state usize, thread usize) usize {
+        usize.From(self.steps.At(usize.From(self.states.At(state)) + thread))
+    }
+
+    fn clear(&self) void {
+        self.states.Resize(0, 0)
+        self.states.Push(0)
+        self.steps.Resize(0, 0)
+        self.matched.Resize(0, 0)
+        self.known.Resize(0, 0)
+        self.turns.Resize(0, 0)
+        for index in 0..self.owners.Len() {
+            self.owners.Set(index, 0)
+        }
+    }
+
+    // Follows a step and all it leads to, and adds those that wait, each with
+    // the slots set on the way.
+    fn reach(&self, program program, start usize, parent u64) void {
+        self.left.Push(u64.From(start))
+        self.left.Push(0)
+        while self.left.Len() > 0 {
+            const mask = self.left.Pop() else { return }
+            const wanted = self.left.Pop() else { return }
+            const step = usize.From(wanted)
+            if self.seen.At(step) == 1 continue
+            self.seen.Set(step, 1)
+            const kind = program.kind(step)
+            if kind == stepJump() || kind == stepSplit() {
+                if kind == stepSplit() {
+                    self.left.Push(program.second(step))
+                    self.left.Push(mask)
+                }
+                self.left.Push(program.first(step))
+                self.left.Push(mask)
+                continue
+            }
+            if kind == stepSave() {
+                self.left.Push(wanted + 1)
+                const slot = program.first(step)
+                const one u64 = 1
+                const kept = slot < u64.From(program.slots)
+                const set = one << slot if kept else 0
+                self.left.Push(mask | set)
+                continue
+            }
+            self.next.Push(wanted)
+            self.next.Push(parent)
+            self.next.Push(mask)
+        }
+    }
+
+    // Returns the state with the steps of `next`, a new one when there is none.
+    fn place(&self, matched u64) usize {
+        const count = self.next.Len() / 3
+        var state usize = 0
+        while state < self.matched.Len() {
+            const alike = self.matched.At(state) == matched
+            if alike && self.size(state) == count && self.same(state) {
+                return state
+            }
+            state += 1
+        }
+        for thread in 0..count { self.steps.Push(self.next.At(thread * 3)) }
+        self.states.Push(u64.From(self.steps.Len()))
+        self.matched.Push(matched)
+        self.known.Resize(self.known.Len() + 128, 0)
+        state
+    }
+
+    fn same(self, state usize) bool {
+        for thread in 0..self.size(state) {
+            const step = u64.From(self.step(state, thread))
+            if step != self.next.At(thread * 3) return false
+        }
+        true
+    }
+
+    // Writes the turn that leads to `next`. Returns the next state, where the
+    // turn starts, whether every thread is new and whether one matched, in
+    // one number that is never zero.
+    fn write(&self, matched u64, thread u64) u64 {
+        const state = self.place(matched)
+        const start = self.turns.Len()
+        const count = self.next.Len() / 3
+        var fresh u64 = 2
+        self.turns.Push(thread)
+        for index in 0..count {
+            const parent = self.next.At(index * 3 + 1)
+            if parent != 0 {
+                fresh = 0
+            }
+            self.turns.Push(parent)
+            self.turns.Push(self.next.At(index * 3 + 2))
+        }
+        const ended u64 = 1 if thread > 0 else 0
+        u64.From(state) * 4294967296 + u64.From(start) * 4 + fresh + ended
+    }
+
+    // Writes the turn that starts a search. It is always the first one.
+    fn begin(&self, program program) void {
+        self.clear()
+        self.next.Resize(0, 0)
+        self.forget()
+        self.reach(program, 0, 0)
+        discard self.write(0, 0)
+    }
+
+    fn forget(&self) void {
+        for step in 0..self.seen.Len() {
+            self.seen.Set(step, 0)
+        }
+    }
+
+    // Works out the turn of a state over a code point.
+    fn work(&self, program program, state usize, code u64) u64 {
+        self.next.Resize(0, 0)
+        self.forget()
+        var matched = self.matched.At(state)
+        var ended u64 = 0
+        for thread in 0..self.size(state) {
+            const step = self.step(state, thread)
+            if program.kind(step) == stepMatch() {
+                ended = u64.From(thread) + 1
+                matched = 1
+                break
+            }
+            if program.takes(step, code) {
+                self.reach(program, step + 1, u64.From(thread) + 1)
+            }
+        }
+        if matched == 0 {
+            self.reach(program, 0, 0)
+        }
+        self.write(matched, ended)
+    }
+
+    // Returns the turn of a state over an ASCII code.
+    fn turn(&self, program program, state usize, byte u64) u64 {
+        const at = state * 128 + usize.From(byte)
+        const known = self.known.At(at)
+        if known > 0 return known
+        const turn = self.work(program, state, byte)
+        self.known.Set(at, turn)
+        turn
+    }
+
+    // Returns the turn of a state over any other code.
+    fn wideTurn(&self, program program, state usize, code u64) u64 {
+        if self.wide.IsEmpty() {
+            self.wide.Resize(1024, 0)
+            self.owners.Resize(1024, 0)
+        }
+        const owner = u64.From(state) * 2097152 + code + 1
+        const at = (state * 31 + usize.From(code)) % 1024
+        if self.owners.At(at) == owner return self.wide.At(at)
+        const turn = self.work(program, state, code)
+        self.owners.Set(at, owner)
+        self.wide.Set(at, turn)
+        turn
+    }
+
+    // Takes one code point from the text, and returns the turn over it.
+    fn take(
+        &self,
+        program program,
+        value String,
+        state usize,
+        &at u64
+    ) u64 {
+        const byte = byteOf(value, at)
+        if byte < 128 {
+            at += 1
+            return self.turn(program, state, byte)
+        }
+        const code = unicode.CodeAt(value, at)
+        at += code.Size
+        self.wideTurn(program, state, code.Value)
+    }
+
+    fn tooWide(self) bool {
+        self.turns.Len() + self.known.Len() > widest() ||
+            self.trace.Len() > longestTrace()
+    }
+
+    // Goes back along the turns from a thread that matched, and finds where
+    // each slot was set last.
+    fn back(self, &way way) void {
+        for slot in 0..way.found.Len() {
+            way.found.Set(slot, 0)
+        }
+        var index = self.last
+        var from = self.best
+        while from > 0 {
+            index -= 1
+            const step = self.trace.At(index)
+            const entry = usize.From(step % 1048576) + usize.From(from) * 2 - 1
+            const mask = self.turns.At(entry + 1)
+            if mask > 0 {
+                mark(mask, step / 1048576 + 1, &way)
+            }
+            from = self.turns.At(entry)
+        }
+    }
+
+    fn keep(&self, thread u64) void {
+        self.best = thread
+        self.last = self.trace.Len()
+    }
+
+    // Looks at the end of the text for a thread that has nothing left to take.
+    fn finish(&self, program program, state usize) void {
+        for thread in 0..self.size(state) {
+            if program.kind(self.step(state, thread)) == stepMatch() {
+                self.keep(u64.From(thread) + 1)
+                return
+            }
+        }
+    }
+
+    // Does what `search` does, with the turns that are known. Returns nothing
+    // when the table grew too wide for this text.
+    fn search(
+        &self,
+        program program,
+        value String,
+        from u64,
+        &way way
+    ) Option<bool> {
+        const size = text.ByteLen(value)
+        way.found.Resize(way.slots.Len(), 0)
+        self.best = 0
+        var at = from
+        var state usize = 0
+        var fresh = true
+        while true {
+            if fresh {
+                at = skipped(program, value, at, size)
+                self.trace.Resize(0, 0)
+                self.trace.Push(at * 1048576)
+            }
+            if at >= size {
+                self.finish(program, state)
+                break
+            }
+            const turn = self.take(program, value, state, &at)
+            const start = (turn % 4294967296) / 4
+            if turn % 2 == 1 {
+                self.keep(self.turns.At(usize.From(start)))
+                // Without slots only the answer is wanted.
+                if way.slots.IsEmpty() {
+                    break
+                }
+            }
+            self.trace.Push(at * 1048576 + start)
+            state = usize.From(turn / 4294967296)
+            fresh = turn % 4 > 1
+            if self.size(state) == 0 {
+                break
+            }
+            if self.tooWide() {
+                self.begin(program)
+                return .None
+            }
+        }
+        way.matched = self.best > 0
+        self.back(&way)
+        .Some(way.matched)
+    }
+}
+
+// Sets the slots of a mask that no later turn has set.
+fn mark(mask u64, place u64, &way way) void {
+    for slot in 0..way.found.Len() {
+        if ((mask >> u64.From(slot)) & 1) == 1 && way.found.At(slot) == 0 {
+            way.found.Set(slot, place)
+        }
+    }
+}
+
+// Holds how many turns a search may keep before the threads take over.
+fn longestTrace() usize {
+    1000000
+}
+
+// Searches with the table when there is one, else with the threads.
+fn seek(
+    program program,
+    value String,
+    from u64,
+    &way way,
+    &left threads,
+    &right threads,
+    &table table
+) bool {
+    if !table.used return search(program, value, from, &way, &left, &right)
+    const found = table.search(program, value, from, &way) else {
+        return search(program, value, from, &way, &left, &right)
+    }
+    found
+}
+
+fn newTable(program program, size u64) table {
+    const used = size > 100 && tabled(program)
+    var seen = vec.NewWords()
+    if used {
+        seen.Resize(program.len(), 0)
+    }
+    var out = table {
+        used = used
+        states = vec.NewWords()
+        steps = vec.NewWords()
+        matched = vec.NewWords()
+        known = vec.NewWords()
+        turns = vec.NewWords()
+        seen = seen
+        left = vec.NewWords()
+        next = vec.NewWords()
+        trace = vec.NewWords()
+        best = 0
+        last = 0
+        wide = vec.NewWords()
+        owners = vec.NewWords()
+    }
+    if used { out.begin(program) }
+    out
+}
+
+// Reports whether a table can do the search: nothing in the expression asks
+// what stands beside a place, and the slots fit a number.
+fn tabled(program program) bool {
+    if program.slots > 64 return false
+    for step in 0..program.len() {
+        if program.kind(step) == stepAssert() return false
+    }
+    true
+}

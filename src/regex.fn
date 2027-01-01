@@ -126,7 +126,8 @@ struct Regex {
         var way = newWay(0)
         var left = newThreads(self.program.len(), 0)
         var right = newThreads(self.program.len(), 0)
-        search(self.program, value, 0, &way, &left, &right)
+        var table = newTable(self.program, text.ByteLen(value))
+        seek(self.program, value, 0, &way, &left, &right, &table)
     }
 
     // Finds the first match in a text.
@@ -142,13 +143,15 @@ struct Regex {
         var way = newWay(slots)
         var left = newThreads(self.program.len(), slots)
         var right = newThreads(self.program.len(), slots)
-        const some = search(
+        var table = newTable(self.program, text.ByteLen(value) - from)
+        const some = seek(
             self.program,
             value,
             from,
             &way,
             &left,
-            &right
+            &right,
+            &table
         )
         if !some return .None
         .Some(matchOf(value, way.found))
@@ -158,21 +161,23 @@ struct Regex {
     // match right after another one does not count.
     fn Each(self, value String, visit fn(Match) void) void {
         const slots = self.program.slots
+        const size = text.ByteLen(value)
         var way = newWay(slots)
         var left = newThreads(self.program.len(), slots)
         var right = newThreads(self.program.len(), slots)
-        const size = text.ByteLen(value)
+        var table = newTable(self.program, size)
         var at u64 = 0
         // Holds the end of the last match, plus one.
         var last u64 = 0
         while at <= size {
-            const some = search(
+            const some = seek(
                 self.program,
                 value,
                 at,
                 &way,
                 &left,
-                &right
+                &right,
+                &table
             )
             if !some return
             const start = way.found.At(0)

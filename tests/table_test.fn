@@ -1,0 +1,70 @@
+package regex
+
+import std.format
+import std.text
+import vec
+
+// Writes a text from a few letters, in an order that a number decides.
+fn mixed(seed u64, count usize) String {
+    const letters = "aab b1-cdé\n"
+    var state = seed
+    var out = vec.NewText()
+    for index in 0..count {
+        state = (state * 1103515245 + 12345 + u64.From(index)) % 2147483648
+        const at = (state / 65536) % 11
+        out.Add(slice(letters, at, at + 1))
+        if at == 8 {
+            out.Add("é")
+        }
+    }
+    out.Take()
+}
+
+// Lists the matches with every group, found with the table or without it.
+fn listed(expression Regex, value String, used bool) String {
+    const slots = expression.program.slots
+    var way = newWay(slots)
+    var left = newThreads(expression.program.len(), slots)
+    var right = newThreads(expression.program.len(), slots)
+    var table = newTable(expression.program, 1000 if used else 0)
+    expect(table.used == used)
+    var out = vec.NewText()
+    var at u64 = 0
+    while at <= text.ByteLen(value) {
+        if !seek(expression.program, value, at, &way, &left, &right, &table) {
+            break
+        }
+        for slot in 0..slots {
+            out.Add(format.U64(way.found.At(slot)) + " ")
+        }
+        out.Add("\n")
+        const end = way.found.At(1) - 1
+        at = end if end > at else at + 1
+    }
+    out.Take()
+}
+
+test "the table finds what the threads find" {
+    const expressions = [
+        "a", "a+b", "(a|b)+?c", "(a*)(b|c*)d?", "([a-c]+)-([0-9]+)",
+        "(?:(a)|(b)|(c))+", "a{2,4}?b", "(a|ab)(c|bcd)?(b*)", "é+",
+        "[^a]+é", "(a+)(b+)?|(é)", ".*1", "(?s).*?1", "(?i)[A-B]+ ",
+        "(((a)|b)*)c", "()a*", "(a|b|1| )*-", "x*"
+    ]
+    for source in expressions {
+        const expression = compiled(source)
+        var seed u64 = 0
+        while seed < 12 {
+            seed += 1
+            const value = mixed(seed, 300)
+            const wanted = listed(expression, value, false)
+            expect(text.Equal(listed(expression, value, true), wanted))
+        }
+    }
+}
+
+test "a table that grows too wide starts again" {
+    const expression = compiled("((a|b)*a(a|b| ){11})1")
+    const value = mixed(7, 20000)
+    expect(listed(expression, value, true) == listed(expression, value, false))
+}
