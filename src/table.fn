@@ -113,7 +113,11 @@ struct table {
             }
             state += 1
         }
-        for thread in 0..count { self.steps.Push(self.next.At(thread * 3)) }
+        var thread usize = 0
+        while thread < count {
+            self.steps.Push(self.next.At(thread * 3))
+            thread += 1
+        }
         self.states.Push(u64.From(self.steps.Len()))
         self.matched.Push(matched)
         self.known.Resize(self.known.Len() + 128, 0)
