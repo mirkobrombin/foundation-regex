@@ -9,6 +9,12 @@ fn widest() usize {
     400000
 }
 
+// A place where a match can only start anew, and the state there.
+struct fresh {
+    at u64
+    state usize
+}
+
 // The turns of a search that were already taken. A state is the list of the
 // steps that wait, the preferred first. A turn from a state over a code
 // point always leads to the same state, and the places of the groups move in
@@ -286,6 +292,36 @@ struct table {
         }
     }
 
+    // Goes over the text while nothing matches and every turn is known, and
+    // keeps no trace. Returns the last place where a match can only start
+    // anew, and leaves the state of that place.
+    fn glide(
+        self,
+        program program,
+        value String,
+        from u64,
+        size u64,
+        state usize
+    ) fresh {
+        var at = skipped(program, value, from, size)
+        var now = state * 128
+        var last = fresh { at = at state = state }
+        while at < size {
+            const byte = byteOf(value, at)
+            if byte > 127 break
+            const turn = self.known.At(now + usize.From(byte))
+            if turn == 0 || (turn & 1) == 1 break
+            at += 1
+            // The place of the next state in the table: its number times 128.
+            now = usize.From((turn >> 25) & 4294967168)
+            if (turn & 2) != 0 {
+                at = skipped(program, value, at, size)
+                last = fresh { at = at state = now / 128 }
+            }
+        }
+        last
+    }
+
     // Does what `search` does, with the turns that are known. Returns nothing
     // when the table grew too wide for this text.
     fn search(
@@ -300,12 +336,30 @@ struct table {
         self.best = 0
         var at = from
         var state usize = 0
-        var fresh = true
+        var anew = true
         while true {
-            if fresh {
-                at = skipped(program, value, at, size)
+            if anew {
+                const last = self.glide(program, value, at, size, state)
+                at = last.at
+                state = last.state
                 self.trace.Resize(0, 0)
                 self.trace.Push(at * 1048576)
+            }
+            if at >= size {
+                self.finish(program, state)
+                break
+            }
+            // Most turns are known, and only move the threads that wait.
+            const many = size - at > stretch()
+            const stop = if many { at + stretch() } else { size }
+            while at < stop {
+                const byte = byteOf(value, at)
+                if byte > 127 break
+                const known = self.known.At(state * 128 + usize.From(byte))
+                if known == 0 || (known & 3) != 0 break
+                at += 1
+                self.trace.Push(at * 1048576 + ((known & 4294967295) >> 2))
+                state = usize.From(known >> 32)
             }
             if at >= size {
                 self.finish(program, state)
@@ -322,7 +376,7 @@ struct table {
             }
             self.trace.Push(at * 1048576 + start)
             state = usize.From(turn / 4294967296)
-            fresh = turn % 4 > 1
+            anew = turn % 4 > 1
             if self.size(state) == 0 {
                 break
             }
@@ -346,6 +400,11 @@ fn mark(mask u64, place u64, &way way) void {
         }
         slot += 1
     }
+}
+
+// Holds how many known turns are taken before the table is asked for its size.
+fn stretch() u64 {
+    4096
 }
 
 // Holds how many turns a search may keep before the threads take over.
